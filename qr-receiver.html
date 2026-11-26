@@ -10426,10 +10426,14 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   let stream = null;
   let barcodeDetector = null;
   let decoderName = "";
+  const useVideoFrames = typeof video.requestVideoFrameCallback === "function"
+    && typeof video.cancelVideoFrameCallback === "function";
   let loopId = null;
+  let cameraRun = 0;
+  let trackedQrArea = null;
+  let lastVideoFrame = 0;
   let lastSeen = "";
   let lastSeenAt = 0;
-  let lastScanAt = 0;
   let history = [];
   let splitGroups = new Map();
   const splitViews = new Map();
@@ -10685,37 +10689,37 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     }
 
     stopCamera(false);
+    const run = cameraRun;
     setStatus("準備中...");
     setState("カメラ起動中");
     updateDiagnostics();
 
     try{
-      let constraints = {
+      const camera = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" } },
         audio: false
-      };
-
-      try{
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
-      }catch(e){
-        throw e;
+      });
+      if(run !== cameraRun){
+        camera.getTracks().forEach(track => track.stop());
+        return;
       }
-
-      video.srcObject = stream;
-      await video.play();
-      await refreshCameras();
-      setStatus("カメラ稼働中");
+      stream = camera;
+      video.srcObject = camera;
       updateTopControls();
+      await video.play();
+      if(run !== cameraRun) return;
+      await refreshCameras();
+      if(run !== cameraRun) return;
+      setStatus("カメラ稼働中");
 
       const decoderReady = await initDecoder();
-      if(decoderReady){
+      if(decoderReady && run === cameraRun){
         setState("読み取り待機中");
-        scanLoop();
+        scheduleScan(run);
       }
     }catch(e){
-      stream = null;
-      video.srcObject = null;
-      updateTopControls();
+      if(run !== cameraRun) return;
+      stopCamera(false);
       setStatus("開始失敗");
       setState(cameraErrorMessage(e), false);
       updateDiagnostics(`エラー: ${(e && (e.name || e.message)) || e}`);
@@ -10723,8 +10727,14 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   }
 
   function stopCamera(showState=true){
-    if(loopId) cancelAnimationFrame(loopId);
+    cameraRun += 1;
+    if(loopId !== null){
+      if(useVideoFrames) video.cancelVideoFrameCallback(loopId);
+      else cancelAnimationFrame(loopId);
+    }
     loopId = null;
+    trackedQrArea = null;
+    lastVideoFrame = 0;
     if(stream){
       stream.getTracks().forEach(t => t.stop());
       stream = null;
@@ -10756,35 +10766,80 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     return "カメラ開始に失敗: " + ((e && (e.message || e.name)) || String(e));
   }
 
-  async function scanLoop(){
-    if(!stream || !decoderName) return;
-    const activeStream = stream;
-    const now = performance.now();
-    if(now - lastScanAt >= 0 && video.readyState >= 2 && video.videoWidth && video.videoHeight){
-      lastScanAt = now;
-      try{
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  function scheduleScan(run){
+    const nextFrame = () => scanLoop(run);
+    loopId = useVideoFrames ? video.requestVideoFrameCallback(nextFrame) : requestAnimationFrame(nextFrame);
+  }
 
-        let value = "";
-        if(barcodeDetector){
-          const codes = await barcodeDetector.detect(canvas);
-          if(stream !== activeStream) return;
-          if(codes && codes.length) value = (codes[0].rawValue || "").trim();
-        }else if(hasJsQR()){
-          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: "dontInvert" });
-          if(code && code.data) value = code.data.trim();
+  function drawScanArea({ x, y, width, height }){
+    if(canvas.width !== width) canvas.width = width;
+    if(canvas.height !== height) canvas.height = height;
+    ctx.drawImage(video, x, y, width, height, 0, 0, width, height);
+  }
+
+  function qrSearchArea(location, source, frame){
+    const points = [location.topLeftCorner, location.topRightCorner, location.bottomRightCorner, location.bottomLeftCorner];
+    const xs = points.map(point => point.x + source.x);
+    const ys = points.map(point => point.y + source.y);
+    const left = Math.min(...xs);
+    const right = Math.max(...xs);
+    const top = Math.min(...ys);
+    const bottom = Math.max(...ys);
+    const margin = Math.max(24, Math.max(right - left, bottom - top) * 0.35);
+    // Align bounds to a grid so small changes in the corners don't resize the canvas.
+    const grid = 64;
+    const x = Math.max(0, Math.floor((left - margin) / grid) * grid);
+    const y = Math.max(0, Math.floor((top - margin) / grid) * grid);
+    const width = Math.min(frame.width, Math.ceil((right + margin) / grid) * grid) - x;
+    const height = Math.min(frame.height, Math.ceil((bottom + margin) / grid) * grid) - y;
+    if(width <= 0 || height <= 0 || width * height >= frame.width * frame.height * 0.75) return null;
+    return { x, y, width, height, frameWidth: frame.width, frameHeight: frame.height };
+  }
+
+  function readJsQr(area){
+    drawScanArea(area);
+    const image = ctx.getImageData(0, 0, area.width, area.height);
+    return jsQR(image.data, image.width, image.height, { inversionAttempts: "dontInvert" });
+  }
+
+  function scanJsQr(frame){
+    let area = trackedQrArea;
+    let code = null;
+    if(area?.frameWidth === frame.width && area.frameHeight === frame.height) code = readJsQr(area);
+    if(!code){
+      area = frame;
+      code = readJsQr(area);
+    }
+    trackedQrArea = code?.location ? qrSearchArea(code.location, area, frame) : null;
+    return (code?.data || "").trim();
+  }
+
+  async function scanLoop(run){
+    if(run !== cameraRun || !stream || !decoderName) return;
+    loopId = null;
+    if(video.readyState >= 2 && video.videoWidth && video.videoHeight){
+      const frameNumber = useVideoFrames ? 0 : video.getVideoPlaybackQuality?.().totalVideoFrames || 0;
+      if(!frameNumber || frameNumber !== lastVideoFrame){
+        lastVideoFrame = frameNumber;
+        try{
+          const frame = { x: 0, y: 0, width: video.videoWidth, height: video.videoHeight };
+          let value = "";
+          if(barcodeDetector){
+            drawScanArea(frame);
+            const codes = await barcodeDetector.detect(canvas);
+            if(run !== cameraRun) return;
+            value = (codes?.[0]?.rawValue || "").trim();
+          }else if(hasJsQR()){
+            value = scanJsQr(frame);
+          }
+          if(value) handleQR(value);
+        }catch(e){
+          if(run !== cameraRun) return;
+          setState("読み取り処理でエラー: " + (e.message || e), false);
         }
-
-        if(value) handleQR(value);
-      }catch(e){
-        if(stream !== activeStream) return;
-        setState("読み取り処理でエラー: " + (e.message || e), false);
       }
     }
-    loopId = requestAnimationFrame(scanLoop);
+    if(run === cameraRun) scheduleScan(run);
   }
 
   function handleQR(value){
